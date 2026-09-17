@@ -1,0 +1,29 @@
+{
+  "name": "@sandom/oracle",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Pinned-Chrome CDP oracle with isolated targets, browser pooling, screenshot capture, and crash-safe process cleanup.",
+  "exports": {
+    ".": "./mod.js",
+    "./chrome": "./chrome.js",
+    "./chrome.json": "./chrome.json",
+    "./install": "./tools/install-chrome.js"
+  },
+  "files": [
+    "mod.js",
+    "chrome.js",
+    "chrome.json",
+    "README.md",
+    "tools/install-chrome.js",
+    "DESIGN.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "publishConfig": { "access": "public" },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fernandoviac/sandom-oracle.git"
+  }
+}

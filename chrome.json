@@ -1,0 +1,12 @@
+{
+  "product": "Chrome/151.0.7922.174",
+  "pinnedOn": "2026-08-25",
+  "purpose": "Every Chrome-oracle parity pin in this suite is calibrated against exactly this browser build. The test runner seeds src/output/cdp-oracle.js with this product string, and the oracle refuses any other build loudly. Provision the approved artifact with deno task oracle:install. Browser upgrades require reviewed artifact hashes and deliberate parity recalibration.",
+  "artifacts": {
+    "mac-arm64": {
+      "url": "https://storage.googleapis.com/chrome-for-testing-public/151.0.7922.174/mac-arm64/chrome-mac-arm64.zip",
+      "sha256": "7897e8c7241500f67f99ddf0ddf86bd173a606f45bb2fc16ea8b3513f149a38b",
+      "executable": "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+    }
+  }
+}

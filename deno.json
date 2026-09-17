@@ -1,0 +1,9 @@
+{
+  "fmt": { "exclude": ["."] },
+  "tasks": {
+    "install": "deno run --allow-net=storage.googleapis.com --allow-read --allow-write --allow-env=HOME,XDG_CACHE_HOME,SANDOM_CHROME_CACHE --allow-run tools/install-chrome.js",
+    "test": "deno test --allow-all test/",
+    "check": "deno check mod.js chrome.js tools/install-chrome.js test/oracle_test.js test/chrome_test.js && deno task test",
+    "package:check": "deno run --allow-run=npm --allow-read tools/check-package.js"
+  }
+}
