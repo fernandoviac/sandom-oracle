@@ -1,6 +1,8 @@
 import { join, resolve } from "node:path";
+// A JSON module import resolves from file and https module URLs alike; a
+// filesystem read of a module-relative URL fails when the library is served.
+import pin from "./chrome.json" with { type: "json" };
 
-const pinUrl = new URL("./chrome.json", import.meta.url);
 // Executable selection is process configuration, like the oracle's browser pool.
 let executableOverride;
 
@@ -21,7 +23,6 @@ export function oracleChromeCacheRoot() {
 export async function oracleChromeSpecification(
   cacheRoot = oracleChromeCacheRoot(),
 ) {
-  const pin = JSON.parse(await Deno.readTextFile(pinUrl));
   const version = /^Chrome\/(\d+\.\d+\.\d+\.\d+)$/.exec(pin.product)?.[1];
   if (!version) {
     throw new Error(

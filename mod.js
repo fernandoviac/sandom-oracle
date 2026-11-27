@@ -350,6 +350,7 @@ async function sweepStaleProfileDirs() {
   }
 }
 
+// Resolves with the DevTools WebSocket URL and the stderr text read so far.
 async function discoverWebSocketUrl(proc) {
   const reader = proc.stderr.getReader();
   const decoder = new TextDecoder();
@@ -370,21 +371,112 @@ async function discoverWebSocketUrl(proc) {
       }
       buf += decoder.decode(value, { stream: true });
       const match = buf.match(/DevTools listening on (ws:\/\/\S+)/);
-      if (match) return match[1];
+      if (match) return { url: match[1], stderr: buf };
     }
   } finally {
     reader.releaseLock();
   }
 }
 
+// Characters of Chrome's stderr kept for failure reports.
+const CHROME_STDERR_TAIL_CHARACTERS = 4096;
+// Lines of that tail that a failure report quotes.
+const CHROME_STDERR_REPORT_LINES = 12;
+// How long a closed CDP connection waits for Chrome's exit status and the end
+// of its output before it reports Chrome as still running.
+const CHROME_EXIT_WAIT_MILLISECONDS = 2000;
+
+// Read Chrome's stdout and stderr for its whole life. When nobody reads a
+// pipe, its kernel buffer (64 KiB on macOS) fills, the next Chrome write to
+// it blocks, and every later CDP call hangs. Measured: Chrome launched with
+// --enable-logging=stderr, a page that logs 400 KB of console lines, and the
+// next Runtime.evaluate never answered. Chrome also writes ERROR lines to
+// stderr without that flag, for example for failed background service
+// requests, so a long-lived browser accumulates output. The last
+// CHROME_STDERR_TAIL_CHARACTERS of stderr stay available for failure reports.
+function drainChromeOutput(proc, stderrBeforeDrain) {
+  const output = { stderrTail: "", finished: null, stop: null };
+  const decoder = new TextDecoder();
+  const keep = (text) => {
+    output.stderrTail = (output.stderrTail + text).slice(
+      -CHROME_STDERR_TAIL_CHARACTERS,
+    );
+  };
+  keep(stderrBeforeDrain);
+  const abort = new AbortController();
+  // An aborted pipe rejects; that is the expected end of a stopped drain.
+  output.finished = Promise.allSettled([
+    proc.stderr.pipeTo(
+      new WritableStream({
+        write: (chunk) => keep(decoder.decode(chunk, { stream: true })),
+      }),
+      { signal: abort.signal },
+    ),
+    proc.stdout.pipeTo(new WritableStream(), { signal: abort.signal }),
+  ]);
+  // Cancels both pipes, which closes their resources.
+  output.stop = async () => {
+    abort.abort();
+    await output.finished;
+  };
+  return output;
+}
+
+// Resolves with `promise`'s value, or with `fallback` at `deadline` (a
+// performance.now() time), whichever comes first.
+async function settleBy(promise, deadline, fallback) {
+  let timer;
+  const expiry = new Promise((resolve) => {
+    timer = setTimeout(
+      () => resolve(fallback),
+      Math.max(0, deadline - performance.now()),
+    );
+  });
+  try {
+    return await Promise.race([promise, expiry]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Why a CDP connection to `browser` closed: Chrome's exit status, or the fact
+// that it still runs, and the tail of its stderr.
+async function describeChromeExit(browser) {
+  const deadline = performance.now() + CHROME_EXIT_WAIT_MILLISECONDS;
+  const status = await settleBy(browser.proc.status, deadline, null);
+  // Chrome's last lines can reach the pipe after its exit status.
+  if (status) await settleBy(browser.output.finished, deadline, null);
+  const pid = browser.proc.pid;
+  const state = status
+    ? `Chrome (pid ${pid}) exited with code ${status.code}${
+      status.signal ? ` (signal ${status.signal})` : ""
+    }`
+    : `Chrome (pid ${pid}) was still running ${CHROME_EXIT_WAIT_MILLISECONDS} ms after the connection closed`;
+  const tail = browser.output.stderrTail.trim().split("\n")
+    .slice(-CHROME_STDERR_REPORT_LINES).join("\n");
+  return `${state}; ${
+    tail ? `the tail of its stderr:\n${tail}` : "it wrote nothing to stderr"
+  }`;
+}
+
 // Minimal CDP JSON-RPC layer over a single WebSocket: send(method, params)
 // resolves when a response with the matching id arrives; on(method, handler)
 // fires for every unsolicited event of that method. Small and specific to
 // what this repo needs — not a general CDP client library.
-function makeRpc(ws) {
+// `describeClosure` resolves with the reason the socket closed. It runs only
+// when a call fails because of the closure. `connectionName` names the
+// connection in `pendingOracleOperations()`.
+//
+// Every connection registers in `openConnections` until its socket closes.
+// A test runner that stops a hung test reads the unanswered calls and the
+// registered event listeners from there, so a hang names the CDP method,
+// the Chrome process and how long the wait has lasted.
+function makeRpc(ws, describeClosure, connectionName) {
   let nextId = 1;
   const pending = new Map();
   const listeners = new Map();
+  const connection = { connectionName, pending, listeners };
+  openConnections.add(connection);
 
   ws.onmessage = (event) => {
     const message = JSON.parse(event.data);
@@ -402,8 +494,8 @@ function makeRpc(ws) {
       return;
     }
     if (message.method) {
-      for (const handler of listeners.get(message.method) ?? []) {
-        handler(message.params);
+      for (const listener of listeners.get(message.method) ?? []) {
+        listener.handler(message.params);
       }
     }
   };
@@ -418,27 +510,43 @@ function makeRpc(ws) {
   // the whole process ("Top-level await promise never resolved") instead of
   // reporting anything. At HEAD the same interference failed loudly at the
   // next openOracle(), so a hang here would have been a regression.
-  let closedReason = null;
+  //
+  // Both rejections carry Chrome's exit status and the tail of its stderr,
+  // because after Chrome exits they are the only record of the cause.
+  let socketClosed = false;
+  let closureReason = null;
+  const reason = () => (closureReason ??= describeClosure());
   ws.addEventListener("close", () => {
-    closedReason = "CDP connection closed mid-call (Chrome exited?)";
-    for (const resolver of pending.values()) {
-      resolver.reject(new Error(closedReason));
-    }
+    socketClosed = true;
+    openConnections.delete(connection);
+    if (pending.size === 0) return;
+    const callers = [...pending.values()];
     pending.clear();
+    reason().then((text) => {
+      for (const resolver of callers) {
+        resolver.reject(new Error(`CDP connection closed mid-call: ${text}`));
+      }
+    });
   });
 
   function send(method, params = {}, sessionId = undefined) {
-    if (closedReason !== null || ws.readyState !== WebSocket.OPEN) {
+    if (socketClosed) {
+      return reason().then((text) => {
+        throw new Error(
+          `cannot send ${method}: the CDP connection closed: ${text}`,
+        );
+      });
+    }
+    if (ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(
         new Error(
-          closedReason ??
-            `cannot send ${method}: the CDP socket is not open (readyState ${ws.readyState})`,
+          `cannot send ${method}: the CDP socket is not open (readyState ${ws.readyState})`,
         ),
       );
     }
     const id = nextId++;
     return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject });
+      pending.set(id, { resolve, reject, method, sessionId, sentAt: performance.now() });
       const payload = { id, method, params };
       if (sessionId) payload.sessionId = sessionId;
       ws.send(JSON.stringify(payload));
@@ -447,11 +555,45 @@ function makeRpc(ws) {
 
   function on(method, handler) {
     if (!listeners.has(method)) listeners.set(method, new Set());
-    listeners.get(method).add(handler);
-    return () => listeners.get(method)?.delete(handler);
+    const listener = { handler, registeredAt: performance.now() };
+    listeners.get(method).add(listener);
+    return () => listeners.get(method)?.delete(listener);
   }
 
   return { send, on };
+}
+
+const openConnections = new Set();
+
+// Every CDP call that has no response yet and every registered event
+// listener, on every open connection, oldest first. Ages are in
+// milliseconds. A test runner calls this when it stops a hung test.
+export function pendingOracleOperations() {
+  const now = performance.now();
+  const operations = [];
+  for (const { connectionName, pending, listeners } of openConnections) {
+    for (const [id, call] of pending) {
+      operations.push({
+        connection: connectionName,
+        kind: "call",
+        method: call.method,
+        id,
+        sessionId: call.sessionId ?? null,
+        ageMs: Math.round(now - call.sentAt),
+      });
+    }
+    for (const [method, registered] of listeners) {
+      for (const listener of registered) {
+        operations.push({
+          connection: connectionName,
+          kind: "event listener",
+          method,
+          ageMs: Math.round(now - listener.registeredAt),
+        });
+      }
+    }
+  }
+  return operations.sort((left, right) => right.ageMs - left.ageMs);
 }
 
 async function waitForOpen(ws) {
@@ -605,12 +747,18 @@ function fontPreloadExpression(fonts) {
 //     each other's results. Per-target isolation covers every caller,
 //     including the ones that never call rasterize() at all.
 //
-// Pool key: deviceScale, and only deviceScale.
+// Pool key: the launch identity, deviceScale, scrollbars and
+// editingBehavior, and nothing else.
 //
 //   * deviceScale MUST be in the key: --force-device-scale-factor is a
 //     LAUNCH flag, and Emulation.setDeviceMetricsOverride does not
 //     reproduce it (see openOracle's doc comment), so a 2x caller genuinely
 //     cannot reuse a 1x browser.
+//   * scrollbars MUST be in the key: the macOS scrollbar style is read from
+//     the profile's preferences when Chrome starts, and classic scrollbars
+//     take layout space that overlay ones do not.
+//   * editingBehavior MUST be in the key: --blink-settings is a LAUNCH flag
+//     that every renderer of the browser reads.
 //   * `fonts` deliberately is NOT in the key. document.fonts is a
 //     per-DOCUMENT FontFaceSet and every handle owns its own tab, so a font
 //     preloaded by one handle is invisible to every other one. Verified
@@ -623,6 +771,9 @@ function fontPreloadExpression(fonts) {
 //     would have let one caller's family name shadow another's, and would
 //     have mutated a browser other handles were already using).
 const sharedBrowsers = new Map();
+function browserPoolKey(deviceScale, scrollbars, editingBehavior) {
+  return `${deviceScale}/${scrollbars}/${editingBehavior}`;
+}
 
 // Every browser this process launched, pooled or not — the set the
 // process-exit teardown reaps. Kept separate from `sharedBrowsers` so a
@@ -676,7 +827,54 @@ function installExitTeardown() {
   });
 }
 
-async function launchBrowser(deviceScale, pooled) {
+// macOS scrollbar style of the launched browser, as the AppKit preference
+// AppleShowScrollBars. "Automatic" (the default) gives overlay scrollbars
+// that take no layout space; "Always" gives classic scrollbars. The value
+// cannot come from a preferences file: CFFIXED_USER_HOME moves the home
+// directory, but cfprefsd still serves the real user's global domain
+// (measured on macOS 26 with `defaults read -g`). It comes from the launch
+// arguments instead (AppKit's argument domain, `-AppleShowScrollBars
+// Always`). Chrome sees the value as its single startup URL and opens it as
+// a file relative to its working directory, so an empty file of that name in
+// the profile directory gives a blank local page and no network request.
+// Headless Chrome refuses a second startup URL ("Multiple targets are not
+// supported in headless mode"), so the value replaces about:blank.
+const SCROLLBAR_PREFERENCES = Object.freeze({ overlay: null, classic: "Always" });
+
+// Blink's text editing behavior of the launched browser, as the
+// editingBehaviorType setting (--blink-settings takes the integer of the
+// mojom::EditingBehavior enum). It selects the caret motion rules of a
+// platform, for example whether word-right skips the space after the word
+// (Windows). The key bindings stay those of the macOS build: Option, not
+// Ctrl, is the word modifier. null keeps the build's own behavior (macOS).
+const EDITING_BEHAVIORS = Object.freeze({ mac: null, windows: 1, linux: 2 });
+
+// The browser's frame clock: BeginFrames from Chrome's own timer, not from
+// the vsync of a physical display. Every frame, every requestAnimationFrame
+// callback and every Page.captureScreenshot waits for a BeginFrame. Chrome on
+// macOS takes them from a CVDisplayLink of the display its window is on
+// (viz ExternalBeginFrameSourceMac) and falls back to a timer only when the
+// display link cannot be created. A headless window still sits on the
+// built-in display, so the oracle inherited that display's power state.
+//
+// Measured 2026-10-12 with the display asleep (pmset: "Display is turned
+// off"), a pooled browser and a new tab per round with an idle second
+// between screenshots: a Chrome trace over a second CDP connection counted
+// 137 CVDisplayLinkCallback events in the first second after launch and none
+// in two seconds once a screenshot had been open for four. The page was
+// visible, its requestAnimationFrame never fired, and the screenshot never
+// returned. Three runs stopped at the same round, about 65 s after launch.
+// With the display held on (caffeinate -u -d), and with this feature and the
+// display asleep, 40 rounds passed. Long test runs met it as screenshots or
+// rAF-waiting evaluations that never answered once the machine's display had
+// gone to sleep.
+//
+// ForceMacVSyncTimerForDebugging drops the display link, so viz runs the
+// timer fallback (BeginFrameArgs::DefaultInterval, 60 Hz) whatever the
+// display does. Frame timing then no longer depends on the machine's screen.
+const FRAME_CLOCK_FEATURE = "ForceMacVSyncTimerForDebugging";
+
+async function launchBrowser(deviceScale, scrollbars, editingBehavior, pooled) {
   const chromePath = await resolveOracleChromeExecutable();
   await sweepStaleProfileDirs();
 
@@ -701,6 +899,10 @@ async function launchBrowser(deviceScale, pooled) {
     `${Deno.pid}\n`,
   );
   await Deno.mkdir(userDataDir, { recursive: true });
+  const showScrollBars = SCROLLBAR_PREFERENCES[scrollbars];
+  if (showScrollBars) {
+    await Deno.writeTextFile(`${userDataDir}/${showScrollBars}`, "");
+  }
 
   const proc = new Deno.Command(chromePath, {
     args: [
@@ -709,20 +911,33 @@ async function launchBrowser(deviceScale, pooled) {
       `--user-data-dir=${userDataDir}`,
       "--no-first-run",
       "--no-default-browser-check",
+      `--enable-features=${FRAME_CLOCK_FEATURE}`,
       ...(deviceScale !== 1
         ? [`--force-device-scale-factor=${deviceScale}`]
         : []),
-      "about:blank",
+      ...(EDITING_BEHAVIORS[editingBehavior] !== null
+        ? [`--blink-settings=editingBehaviorType=${EDITING_BEHAVIORS[editingBehavior]}`]
+        : []),
+      // No page goes into the back/forward cache: the oracle never
+      // navigates through history, and a cached page's frame host swap is
+      // the suspected cause of a navigation Chrome leaves uncommitted (the
+      // tab stays bound to a frame host that never becomes active). If an
+      // uncommitted navigation appears again, this did not cure it.
+      "--disable-back-forward-cache",
+      ...(showScrollBars
+        ? ["-AppleShowScrollBars", showScrollBars]
+        : ["about:blank"]),
     ],
+    cwd: userDataDir,
     stdout: "piped",
     stderr: "piped",
     env: { CFFIXED_USER_HOME: userDataDir },
   }).spawn();
   browserLaunchCount++;
 
-  let browserWsUrl;
+  let discovery;
   try {
-    browserWsUrl = await discoverWebSocketUrl(proc);
+    discovery = await discoverWebSocketUrl(proc);
   } catch (err) {
     // Teardown must never REPLACE the failure that caused it. The common way
     // to land here is Chrome having been SIGKILLed mid-launch by another
@@ -747,10 +962,15 @@ async function launchBrowser(deviceScale, pooled) {
   // unpooled one is killed and awaited by its own close().
   if (pooled) proc.unref();
 
+  const browserWsUrl = discovery.url;
   const browser = {
     deviceScale,
+    scrollbars,
+    editingBehavior,
+    poolKey: browserPoolKey(deviceScale, scrollbars, editingBehavior),
     pooled,
     proc,
+    output: drainChromeOutput(proc, discovery.stderr),
     userDataDir,
     browserWsUrl,
     port: browserWsUrl.match(/:(\d+)\//)[1],
@@ -761,7 +981,7 @@ async function launchBrowser(deviceScale, pooled) {
     dead: false,
     intentionalDisconnect: false,
     // Set by acquireSharedBrowser once this browser is the pool's entry for
-    // its deviceScale, so eviction can tell it apart from a replacement.
+    // its launch identity, so eviction can tell it apart from a replacement.
     poolEntry: null,
   };
   liveBrowsers.add(browser);
@@ -780,7 +1000,11 @@ async function openBrowserSocket(browser) {
     browser.dead = true;
   });
   browser.browserWs = ws;
-  browser.browserRpc = makeRpc(ws);
+  browser.browserRpc = makeRpc(
+    ws,
+    () => describeChromeExit(browser),
+    `browser connection to Chrome process ${browser.proc.pid}`,
+  );
 }
 
 // Single-flight: two concurrent acquires of the same idle pooled browser
@@ -795,16 +1019,17 @@ async function connectBrowser(browser) {
   }
 }
 
-async function acquireSharedBrowser(deviceScale) {
+async function acquireSharedBrowser(deviceScale, scrollbars, editingBehavior) {
+  const key = browserPoolKey(deviceScale, scrollbars, editingBehavior);
   for (let attempt = 0;; attempt++) {
-    let pending = sharedBrowsers.get(deviceScale);
+    let pending = sharedBrowsers.get(key);
     if (!pending) {
-      pending = launchBrowser(deviceScale, true);
-      sharedBrowsers.set(deviceScale, pending);
+      pending = launchBrowser(deviceScale, scrollbars, editingBehavior, true);
+      sharedBrowsers.set(key, pending);
       // A failed launch must not poison the pool for every later caller.
       pending.catch(() => {
-        if (sharedBrowsers.get(deviceScale) === pending) {
-          sharedBrowsers.delete(deviceScale);
+        if (sharedBrowsers.get(key) === pending) {
+          sharedBrowsers.delete(key);
         }
       });
     }
@@ -819,7 +1044,7 @@ async function acquireSharedBrowser(deviceScale) {
       evictSharedBrowser(browser);
       if (attempt > 0) {
         throw new Error(
-          `pooled Chrome (deviceScale ${deviceScale}) is gone and relaunching it failed: ${err.message}`,
+          `pooled Chrome (deviceScale ${deviceScale}, scrollbars ${scrollbars}, editingBehavior ${editingBehavior}) is gone and relaunching it failed: ${err.message}`,
           { cause: err },
         );
       }
@@ -835,9 +1060,9 @@ async function acquireSharedBrowser(deviceScale) {
 function evictSharedBrowser(browser) {
   if (
     browser.poolEntry &&
-    sharedBrowsers.get(browser.deviceScale) === browser.poolEntry
+    sharedBrowsers.get(browser.poolKey) === browser.poolEntry
   ) {
-    sharedBrowsers.delete(browser.deviceScale);
+    sharedBrowsers.delete(browser.poolKey);
   }
   discardDeadBrowser(browser);
 }
@@ -891,8 +1116,12 @@ async function destroyBrowser(browser) {
   browser.browserWs = null;
   browser.browserRpc = null;
   if (browser.pooled) browser.proc.ref();
+  // SIGKILL: the browser and its profile are discarded, so a graceful
+  // shutdown only spends time. Measured 2026-10-09 under load: after SIGTERM
+  // Chrome took 2.7 s and more to exit, the whole of a test runner's 3000 ms
+  // cleanup budget.
   try {
-    browser.proc.kill();
+    browser.proc.kill("SIGKILL");
   } catch {
     // Chrome already exited (it can be SIGKILLed by another process's orphan
     // sweep at any time). This is a teardown, and throwing here would surface
@@ -900,8 +1129,7 @@ async function destroyBrowser(browser) {
     // the real assertion failure that sent us there.
   }
   await browser.proc.status.catch(() => {});
-  await browser.proc.stdout.cancel();
-  await browser.proc.stderr.cancel();
+  await browser.output.stop();
   await Deno.remove(browser.userDataDir, { recursive: true }).catch(() => {});
   await Deno.remove(`${browser.userDataDir}${OWNER_MARKER_SUFFIX}`).catch(
     () => {},
@@ -920,7 +1148,11 @@ async function openTab(browser) {
   const target = await res.json();
   const ws = new WebSocket(target.webSocketDebuggerUrl);
   await waitForOpen(ws);
-  const rpc = makeRpc(ws);
+  const rpc = makeRpc(
+    ws,
+    () => describeChromeExit(browser),
+    `page ${target.id} in Chrome process ${browser.proc.pid}`,
+  );
   await rpc.send("Page.enable");
   await rpc.send("Runtime.enable");
   const frameTree = await rpc.send("Page.getFrameTree");
@@ -1009,11 +1241,22 @@ async function assertPinnedBrowserVersion(browser) {
 // rounding boundaries disagree. The LZF-N oracle stays available for
 // contracts that deliberately certify real-display behavior.
 // deviceScale and rasterScale are mutually exclusive.
+//
+// scrollbars: "overlay" (the default) or "classic", the macOS scrollbar
+// style of the launched browser (see SCROLLBAR_PREFERENCES). Overlay bars are
+// hidden at rest and take no layout space; classic bars are always painted
+// and take their thickness from the scroller's content box.
+//
+// editingBehavior: "mac" (the default), "windows" or "linux", the caret
+// motion rules of Blink's text editing (see EDITING_BEHAVIORS). The pinned
+// browser is the macOS build, so its key bindings stay those of macOS.
 export async function openOracle(
   {
     fonts,
     deviceScale = 1,
     rasterScale = 1,
+    scrollbars = "overlay",
+    editingBehavior = "mac",
     shared = false,
   } = {},
 ) {
@@ -1027,6 +1270,16 @@ export async function openOracle(
   if (!Number.isFinite(rasterScale) || rasterScale <= 0) {
     throw new Error(`openOracle: invalid rasterScale ${rasterScale}`);
   }
+  if (!Object.hasOwn(SCROLLBAR_PREFERENCES, scrollbars)) {
+    throw new RangeError(
+      `openOracle: scrollbars must be "overlay" or "classic", got ${JSON.stringify(scrollbars)}`,
+    );
+  }
+  if (!Object.hasOwn(EDITING_BEHAVIORS, editingBehavior)) {
+    throw new RangeError(
+      `openOracle: editingBehavior must be "mac", "windows" or "linux", got ${JSON.stringify(editingBehavior)}`,
+    );
+  }
   await sweepOrphans();
 
   let browser;
@@ -1034,9 +1287,9 @@ export async function openOracle(
   for (let attempt = 0;; attempt++) {
     tab = null;
     if (shared) {
-      browser = await acquireSharedBrowser(deviceScale);
+      browser = await acquireSharedBrowser(deviceScale, scrollbars, editingBehavior);
     } else {
-      browser = await launchBrowser(deviceScale, false);
+      browser = await launchBrowser(deviceScale, scrollbars, editingBehavior, false);
     }
     try {
       // The pooled path already connected during acquire (reconnecting a
